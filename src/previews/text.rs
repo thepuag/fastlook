@@ -29,6 +29,7 @@ pub fn open(parent: HWND, path: &Path, max: (i32, i32)) -> Result<Box<dyn View>>
     let mut data = Vec::new();
     if let Ok(f) = std::fs::File::open(path) { let _ = f.take(1_000_000).read_to_end(&mut data); }
     let text = String::from_utf8_lossy(&data).replace("\r\n", "\n").replace('\n', "\r\n");
+    drop(data);
     // multilínea | autoscroll | solo lectura | barra vertical
     let edit = child(parent, w!("EDIT"), 0x0004 | 0x0040 | 0x0800 | 0x0020_0000)?;
     unsafe {

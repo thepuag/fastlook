@@ -9,11 +9,19 @@ fn class(h: HWND) -> String {
 }
 
 /// Solo capturamos Espacio en la lista de archivos (no al renombrar ni buscar)
-pub fn file_list_focused(fg: HWND) -> bool {
-    if !matches!(class(fg).as_str(), "CabinetWClass" | "Progman" | "WorkerW") { return false; }
+pub fn file_list_focus(fg: HWND) -> Option<HWND> {
+    if !matches!(class(fg).as_str(), "CabinetWClass" | "Progman" | "WorkerW") { return None; }
     let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
     let ok = unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(fg, None), &mut info).is_ok() };
-    ok && matches!(class(info.hwndFocus).as_str(), "DirectUIHWND" | "SysListView32")
+    if ok && matches!(class(info.hwndFocus).as_str(), "DirectUIHWND" | "SysListView32") {
+        Some(info.hwndFocus)
+    } else {
+        None
+    }
+}
+
+pub fn file_list_focused(fg: HWND) -> bool {
+    file_list_focus(fg).is_some()
 }
 
 pub fn selected_file() -> Option<PathBuf> {

@@ -1,4 +1,5 @@
 use std::path::Path;
+use crate::controls::{Action, Model};
 use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::{Foundation::*, Graphics::Gdi::HDC, UI::WindowsAndMessaging::*};
 
@@ -7,6 +8,8 @@ pub trait View {
     fn layout(&mut self, _w: i32, _h: i32) {}
     fn paint(&self, _dc: HDC) {}
     fn event(&mut self, _msg: u32, _w: WPARAM, _l: LPARAM) {}
+    fn control_model(&self) -> Model { Model::Generic }
+    fn control_action(&mut self, _action: Action) {}
 }
 
 pub fn child(parent: HWND, class: PCWSTR, style: u32) -> Result<HWND> {

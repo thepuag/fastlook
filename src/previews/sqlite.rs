@@ -27,7 +27,7 @@ fn read(db: &Connection, table: &str) -> rusqlite::Result<Grid> {
             ValueRef::Blob(v) => format!("<BLOB {} bytes>", v.len()),
         })).collect::<rusqlite::Result<_>>()?);
     }
-    Ok(Grid { header, rows })
+    Ok(Grid::from_rows(header, rows))
 }
 
 pub fn open(parent: HWND, path: &Path, max: (i32, i32)) -> Result<Box<dyn View>> {

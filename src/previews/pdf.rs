@@ -1,4 +1,5 @@
 use super::{fail, image::{self, Image}, View};
+use crate::controls::{Action, Model};
 use resvg::tiny_skia::Pixmap;
 use std::path::Path;
 use windows::core::{Interface, Result, HSTRING};
@@ -45,26 +46,18 @@ fn background<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 
 fn draw(doc: &Doc, page: u32, max: (i32, i32)) -> Result<Image> {
     let png = background(|| doc.render(page, max))?;
-    image::from_pixmap(&Pixmap::decode_png(&png).map_err(fail)?)
+    let pixmap = Pixmap::decode_png(&png).map_err(fail)?;
+    // Libera el PNG comprimido antes de asignar el bitmap final de Windows.
+    // Reduce el pico de RAM durante la apertura y al cambiar de página.
+    drop(png);
+    image::from_pixmap(&pixmap)
 }
 
 struct Pdf { doc: Doc, page: u32, count: u32, parent: HWND, max: (i32, i32), client: (i32, i32), image: Image }
 
-impl View for Pdf {
-    fn size(&self) -> (i32, i32) { self.image.size() }
-    fn layout(&mut self, w: i32, h: i32) {
-        self.client = (w, h);
-        self.image.layout(w, h);
-    }
-    fn paint(&self, dc: HDC) { self.image.paint(dc) }
-    // rueda, flechas y RePág/AvPág cambian de página
-    fn event(&mut self, msg: u32, w: WPARAM, _: LPARAM) {
-        let step = match (msg, w.0 as u16) {
-            (WM_MOUSEWHEEL, _) => if ((w.0 >> 16) as i16) > 0 { -1 } else { 1 },
-            (WM_KEYDOWN, 0x22 | 0x27 | 0x28) => 1,
-            (WM_KEYDOWN, 0x21 | 0x25 | 0x26) => -1,
-            _ => return,
-        };
+impl Pdf {
+    fn step(&mut self, step: i32) {
+        if self.count == 0 { return; }
         let next = (self.page as i32 + step).clamp(0, self.count as i32 - 1) as u32;
         if next == self.page { return; }
         if let Ok(mut image) = draw(&self.doc, next, self.max) {
@@ -76,8 +69,34 @@ impl View for Pdf {
     }
 }
 
+impl View for Pdf {
+    fn size(&self) -> (i32, i32) { self.image.size() }
+    fn layout(&mut self, w: i32, h: i32) {
+        self.client = (w, h);
+        self.image.layout(w, h);
+    }
+    fn paint(&self, dc: HDC) { self.image.paint(dc) }
+    fn control_model(&self) -> Model { Model::Pages { page: self.page + 1, total: self.count } }
+    fn control_action(&mut self, action: Action) {
+        match action {
+            Action::PreviousPage => self.step(-1),
+            Action::NextPage => self.step(1),
+            _ => {}
+        }
+    }
+    // rueda, flechas y RePág/AvPág cambian de página.
+    fn event(&mut self, msg: u32, w: WPARAM, _: LPARAM) {
+        let step = match (msg, w.0 as u16) {
+            (WM_MOUSEWHEEL, _) => if ((w.0 >> 16) as i16) > 0 { -1 } else { 1 },
+            (WM_KEYDOWN, 0x22 | 0x27 | 0x28) => 1,
+            (WM_KEYDOWN, 0x21 | 0x25 | 0x26) => -1,
+            _ => return,
+        };
+        self.step(step);
+    }
+}
+
 pub fn open(parent: HWND, path: &Path, max: (i32, i32)) -> Result<Box<dyn View>> {
-    let max = (max.0, max.1 * 6 / 5);
     let doc = background(|| Doc::load(path))?;
     let count = doc.0.PageCount()?;
     let image = draw(&doc, 0, max)?;

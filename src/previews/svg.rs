@@ -18,6 +18,8 @@ thread_local! {
 pub fn open(_: HWND, path: &Path, max: (i32, i32)) -> Result<Box<dyn View>> {
     let data = std::fs::read(path).map_err(fail)?;
     let tree = OPTIONS.with(|o| usvg::Tree::from_data(&data, o)).map_err(fail)?;
+    // El árbol ya contiene el SVG analizado: libera los bytes de origen antes del rasterizado.
+    drop(data);
     let s = tree.size();
     let k = (max.0 as f32 / s.width()).min(max.1 as f32 / s.height());
     let mut pix = tiny_skia::Pixmap::new((s.width() * k) as u32, (s.height() * k) as u32)
