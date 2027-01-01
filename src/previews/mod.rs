@@ -1,15 +1,18 @@
 use std::path::Path;
-use crate::controls::{Action, Model};
 use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::{Foundation::*, Graphics::Gdi::HDC, UI::WindowsAndMessaging::*};
 
+pub mod bar;
+use bar::{Action, Item};
+
 pub trait View {
-    fn size(&self) -> (i32, i32);
-    fn layout(&mut self, _w: i32, _h: i32) {}
+    fn size(&self) -> (i32, i32); // tamaño natural del contenido
+    fn layout(&mut self, _area: RECT) {}
     fn paint(&self, _dc: HDC) {}
     fn event(&mut self, _msg: u32, _w: WPARAM, _l: LPARAM) {}
-    fn control_model(&self) -> Model { Model::Generic }
-    fn control_action(&mut self, _action: Action) {}
+    fn controls(&self) -> Vec<Item> { Vec::new() } // botones de la barra
+    fn action(&mut self, _a: Action) {}
+    fn pans(&self) -> bool { false } // arrastrar mueve el contenido
 }
 
 pub fn child(parent: HWND, class: PCWSTR, style: u32) -> Result<HWND> {

@@ -1,45 +1,210 @@
 #![windows_subsystem = "windows"]
-mod controls;
 mod explorer;
 mod previews;
 
+use previews::{bar::{self, Action, Item}, View};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst};
 use windows::core::{w, Result};
-use windows::Win32::{
-    Foundation::*,
-    Graphics::{Dwm::*, Gdi::*},
-    System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::AttachThreadInput},
-    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
-};
+use windows::Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::AttachThreadInput},
+    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
 
 const TOGGLE: u32 = WM_APP; // wparam: 1 abrir, 0 cerrar
+const MIDDLE_START: u32 = WM_APP + 1;
+const MIDDLE_END: u32 = WM_APP + 2;
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
-static CONTROL_KIND: AtomicIsize = AtomicIsize::new(0); // 0 genérico, 1 medios, 2 imagen, 3 páginas
-
-// El hook de ratón se ejecuta en el hilo del hook, independientemente de los controles hijos.
-static POINTER_MODE: AtomicIsize = AtomicIsize::new(0); // 0 ninguno, 1 mover, 2 redimensionar
-static POINTER_EDGES: AtomicIsize = AtomicIsize::new(0); // izquierda=1, derecha=2, arriba=4, abajo=8
-static POINTER_X: AtomicIsize = AtomicIsize::new(0);
-static POINTER_Y: AtomicIsize = AtomicIsize::new(0);
-static ORIGIN_LEFT: AtomicIsize = AtomicIsize::new(0);
-static ORIGIN_TOP: AtomicIsize = AtomicIsize::new(0);
-static ORIGIN_RIGHT: AtomicIsize = AtomicIsize::new(0);
-static ORIGIN_BOTTOM: AtomicIsize = AtomicIsize::new(0);
-static POINTER_RATIO: AtomicU64 = AtomicU64::new(1.0f64.to_bits());
-
+static MIDDLE_PENDING: AtomicBool = AtomicBool::new(false);
+static MIDDLE_START_X: AtomicIsize = AtomicIsize::new(0);
+static MIDDLE_START_Y: AtomicIsize = AtomicIsize::new(0);
 thread_local! {
-    static VIEW: RefCell<Option<Box<dyn previews::View>>> = RefCell::new(None);
+    static VIEW: RefCell<Option<Box<dyn View>>> = RefCell::new(None);
     static PREVIOUS: Cell<isize> = Cell::new(0);
     static PREVIOUS_FOCUS: Cell<isize> = Cell::new(0);
-    static WINDOWED_RECT: Cell<Option<RECT>> = Cell::new(None);
-    static CONTROL_CAPTURE: Cell<bool> = Cell::new(false);
+    static NATURAL: Cell<(i32, i32)> = Cell::new((0, 0));
+    static SHAPE: Cell<(i32, i32)> = Cell::new((1, 1)); // proporción al redimensionar
+    static FULL: Cell<Option<RECT>> = Cell::new(None);
+    static HOVER: Cell<(i32, i32)> = Cell::new((-1, -1));
+    static SLIDING: Cell<Option<bool>> = Cell::new(None);
+    static MIDDLE_DRAG: Cell<Option<(POINT, POINT)>> = Cell::new(None);
 }
 
-unsafe fn action(vk: u16) -> Option<bool> {
+fn with<R>(f: impl FnOnce(&mut Box<dyn View>) -> R) -> Option<R> {
+    VIEW.with(|v| v.try_borrow_mut().ok()?.as_mut().map(f))
+}
+unsafe fn dp(hwnd: HWND, n: i32) -> i32 { n * GetDpiForWindow(hwnd) as i32 / 96 }
+unsafe fn client(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    let _ = GetClientRect(hwnd, &mut r);
+    r
+}
+unsafe fn bar_rect(hwnd: HWND) -> RECT {
+    let mut r = client(hwnd);
+    r.top = r.bottom - dp(hwnd, 44);
+    r
+}
+unsafe fn monitor(hwnd: HWND) -> MONITORINFO {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
+    mi
+}
+unsafe fn redraw(hwnd: HWND) { let _ = InvalidateRect(hwnd, None, false); }
+
+// controles de la vista + pantalla completa
+unsafe fn items() -> Vec<Item> {
+    let mut list = with(|v| v.controls()).unwrap_or_default();
+    if NATURAL.get().1 > 0 {
+        let icon = if FULL.get().is_some() { "\u{E73F}" } else { "\u{E740}" };
+        list.push(Item::Button(icon, Action::Full));
+    }
+    list
+}
+
+unsafe fn relayout(hwnd: HWND) {
+    let mut area = client(hwnd);
+    area.bottom = bar_rect(hwnd).top;
+    with(|v| v.layout(area));
+    redraw(hwnd);
+}
+
+unsafe fn move_to(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+}
+
+unsafe fn place(hwnd: HWND, from: HWND) {
+    let Some((w, h)) = with(|v| v.size()) else { return };
+    NATURAL.set((w, h));
+    let r = monitor(from).rcWork;
+    let kw = (r.right - r.left) as f32 * 0.75 / w.max(1) as f32;
+    let kh = if h > 0 { (r.bottom - r.top) as f32 * 0.75 / h as f32 } else { 1.0 };
+    let k = kw.min(kh).min(1.0);
+    let cw = ((w as f32 * k) as i32).max(dp(hwnd, 360));
+    let ch = if h > 0 { ((h as f32 * k) as i32).max(dp(hwnd, 200)) } else { 0 };
+    SHAPE.set((cw, ch));
+    let total = ch + dp(hwnd, 44);
+    let (x, y) = if from == hwnd {
+        let mut current = RECT::default();
+        if GetWindowRect(hwnd, &mut current).is_ok() {
+            (
+                current.left.clamp(r.left, (r.right - cw).max(r.left)),
+                current.top.clamp(r.top, (r.bottom - total).max(r.top)),
+            )
+        } else {
+            ((r.left + r.right - cw) / 2, (r.top + r.bottom - total) / 2)
+        }
+    } else {
+        ((r.left + r.right - cw) / 2, (r.top + r.bottom - total) / 2)
+    };
+    move_to(hwnd, x, y, cw, total);
+}
+
+unsafe fn toggle_full(hwnd: HWND) {
+    let (r, saved) = match FULL.take() {
+        Some(r) => (r, None),
+        None => {
+            let mut old = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut old);
+            (monitor(hwnd).rcMonitor, Some(old))
+        }
+    };
+    FULL.set(saved);
+    FULLSCREEN.store(saved.is_some(), SeqCst);
+    move_to(hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top);
+}
+
+unsafe fn act(hwnd: HWND, a: Action) {
+    if matches!(a, Action::Full) { toggle_full(hwnd) } else { with(|v| v.action(a)); }
+    redraw(hwnd);
+}
+
+// Los bordes redimensionan; el resto de la ventana queda disponible para sus controles.
+unsafe fn hit_test(hwnd: HWND, l: LPARAM) -> u32 {
+    let mut p = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
+    let _ = ScreenToClient(hwnd, &mut p);
+    let c = client(hwnd);
+    if FULL.get().is_none() {
+        let (m, tall) = (dp(hwnd, 7), SHAPE.get().1 > 0);
+        let (left, right) = (p.x < m, p.x >= c.right - m);
+        let (top, bottom) = (tall && p.y < m, tall && p.y >= c.bottom - m);
+        let code = match (left, right, top, bottom) {
+            (true, _, true, _) => HTTOPLEFT, (_, true, true, _) => HTTOPRIGHT,
+            (true, _, _, true) => HTBOTTOMLEFT, (_, true, _, true) => HTBOTTOMRIGHT,
+            (true, ..) => HTLEFT, (_, true, ..) => HTRIGHT,
+            (_, _, true, _) => HTTOP, (_, _, _, true) => HTBOTTOM,
+            _ => 0,
+        };
+        if code != 0 { return code; }
+    }
+    HTCLIENT
+}
+
+// mantiene la proporción al arrastrar un borde
+unsafe fn sizing(hwnd: HWND, edge: usize, r: &mut RECT) {
+    let (cw, ch) = SHAPE.get();
+    let bar = dp(hwnd, 44);
+    let mut width = r.right - r.left;
+    if (edge == 3 || edge == 6) && ch > 0 { width = (r.bottom - r.top - bar) * cw / ch; }
+    width = width.max(dp(hwnd, 360));
+    let height = width * ch / cw.max(1) + bar;
+    if [1, 4, 7].contains(&edge) { r.left = r.right - width } else { r.right = r.left + width }
+    if [3, 4, 5].contains(&edge) { r.top = r.bottom - height } else { r.bottom = r.top + height }
+}
+
+unsafe fn mouse(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) {
+    let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
+    let (r, list) = (bar_rect(hwnd), items());
+    match msg {
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            if y < r.top {
+                with(|v| v.event(msg, w, l));
+            } else if let Some(a) = bar::hit(&list, r, x, y) {
+                SLIDING.set(match a { Action::Seek(_) => Some(false), Action::Volume(_) => Some(true), _ => None });
+                act(hwnd, a);
+            }
+        }
+        WM_MOUSEMOVE => {
+            HOVER.set((x, y));
+            if GetCapture() == hwnd {
+                if let Some(volume) = SLIDING.get() {
+                    if let Some(a) = bar::slide(&list, r, x, volume) { act(hwnd, a); }
+                } else {
+                    with(|v| v.event(msg, w, l));
+                }
+            }
+        }
+        _ => {
+            SLIDING.set(None);
+            with(|v| v.event(msg, w, l));
+            let _ = ReleaseCapture();
+        }
+    }
+    redraw(hwnd);
+}
+
+// doble búfer: sin parpadeos
+unsafe fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let c = client(hwnd);
+    let mem = CreateCompatibleDC(dc);
+    let bitmap = CreateCompatibleBitmap(dc, c.right, c.bottom);
+    let old = SelectObject(mem, bitmap);
+    bar::fill(mem, c, bar::BG);
+    let list = items();
+    with(|v| v.paint(mem));
+    let (x, y) = HOVER.get();
+    bar::draw(mem, bar_rect(hwnd), &list, POINT { x, y });
+    let _ = BitBlt(dc, 0, 0, c.right, c.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    let _ = DeleteObject(bitmap);
+    let _ = DeleteDC(mem);
+    let _ = EndPaint(hwnd, &ps);
+}
+
+unsafe fn key_action(vk: u16) -> Option<bool> {
     let mods = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN];
     if mods.iter().any(|m| GetAsyncKeyState(m.0 as i32) < 0) { return None; }
     let fg = GetForegroundWindow();
@@ -58,7 +223,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if HELD.swap(false, SeqCst) { return LRESULT(1); }
             } else if HELD.load(SeqCst) {
                 return LRESULT(1);
-            } else if let Some(open) = action(vk) {
+            } else if let Some(open) = key_action(vk) {
                 HELD.store(true, SeqCst);
                 let _ = PostMessageW(HWND(WINDOW.load(SeqCst) as _), TOGGLE, WPARAM(open as usize), LPARAM(0));
                 return LRESULT(1);
@@ -68,194 +233,74 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     CallNextHookEx(HHOOK::default(), code, w, l)
 }
 
-fn control_hit_model() -> controls::Model {
-    match CONTROL_KIND.load(SeqCst) {
-        1 => controls::Model::Media { playing: false, position: 0.0, volume: 0.0 },
-        2 => controls::Model::Image,
-        3 => controls::Model::Pages { page: 1, total: 1 },
-        _ => controls::Model::Generic,
-    }
-}
-
-unsafe fn is_vertical_scrollbar_at(hwnd: HWND, p: POINT) -> bool {
-    let mut target = WindowFromPoint(p);
-    while target != hwnd && !target.0.is_null() && IsChild(hwnd, target).as_bool() {
-        let mut info = SCROLLBARINFO {
-            cbSize: std::mem::size_of::<SCROLLBARINFO>() as u32,
-            ..Default::default()
-        };
-        if GetScrollBarInfo(target, OBJID_VSCROLL, &mut info).is_ok() {
-            let r = info.rcScrollBar;
-            if p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom {
-                return true;
-            }
-        }
-        let Ok(parent) = GetParent(target) else { break };
-        target = parent;
-    }
-    false
-}
-
-unsafe fn begin_pointer(hwnd: HWND, p: POINT) {
-    if !VISIBLE.load(SeqCst) || FULLSCREEN.load(SeqCst) { return; }
-    let mut r = RECT::default();
-    if GetWindowRect(hwnd, &mut r).is_err() { return; }
-    if p.x < r.left || p.x >= r.right || p.y < r.top || p.y >= r.bottom { return; }
-    if is_vertical_scrollbar_at(hwnd, p) {
-        POINTER_MODE.store(0, SeqCst);
-        return;
-    }
-
-    let border = (GetDpiForWindow(hwnd).max(96) as i32 * 8 / 96).max(7);
-    let left = p.x - r.left < border;
-    let right = r.right - p.x <= border;
-    let top = p.y - r.top < border;
-    let bottom = r.bottom - p.y <= border;
-    let edges = (if left { 1 } else { 0 }) | (if right { 2 } else { 0 })
-        | (if top { 4 } else { 0 }) | (if bottom { 8 } else { 0 });
-
-    // La barra de controles queda reservada para sus acciones, no para arrastrar.
-    if edges == 0 && p.y >= r.bottom - controls::bar_height(hwnd) {
-        POINTER_MODE.store(0, SeqCst);
-        return;
-    }
-
-    POINTER_X.store(p.x as isize, SeqCst);
-    POINTER_Y.store(p.y as isize, SeqCst);
-    ORIGIN_LEFT.store(r.left as isize, SeqCst);
-    ORIGIN_TOP.store(r.top as isize, SeqCst);
-    ORIGIN_RIGHT.store(r.right as isize, SeqCst);
-    ORIGIN_BOTTOM.store(r.bottom as isize, SeqCst);
-    let ratio = (r.right - r.left) as f64 / (r.bottom - r.top).max(1) as f64;
-    POINTER_RATIO.store(ratio.to_bits(), SeqCst);
-    POINTER_EDGES.store(edges as isize, SeqCst);
-    POINTER_MODE.store(if edges == 0 { 1 } else { 2 }, SeqCst);
-}
-
-unsafe fn move_or_resize(hwnd: HWND, p: POINT) {
-    let mode = POINTER_MODE.load(SeqCst);
-    if mode == 0 || !VISIBLE.load(SeqCst) { return; }
-    let dx = p.x - POINTER_X.load(SeqCst) as i32;
-    let dy = p.y - POINTER_Y.load(SeqCst) as i32;
-    if dx.abs() < 2 && dy.abs() < 2 { return; }
-
-    let left0 = ORIGIN_LEFT.load(SeqCst) as i32;
-    let top0 = ORIGIN_TOP.load(SeqCst) as i32;
-    let right0 = ORIGIN_RIGHT.load(SeqCst) as i32;
-    let bottom0 = ORIGIN_BOTTOM.load(SeqCst) as i32;
-    let ow = right0 - left0;
-    let oh = bottom0 - top0;
-
-    if mode == 1 {
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, left0 + dx, top0 + dy, ow, oh,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        return;
-    }
-
-    let edges = POINTER_EDGES.load(SeqCst) as i32;
-    let hor = edges & 3 != 0;
-    let ver = edges & 12 != 0;
-    let ratio = f64::from_bits(POINTER_RATIO.load(SeqCst)).clamp(0.1, 10.0);
-    let mut nw = ow as f64;
-    let mut nh = oh as f64;
-    let candidate_w = if edges & 1 != 0 { ow - dx } else if edges & 2 != 0 { ow + dx } else { ow };
-    let candidate_h = if edges & 4 != 0 { oh - dy } else if edges & 8 != 0 { oh + dy } else { oh };
-
-    if hor && ver {
-        let changed_w = (candidate_w - ow).abs() as f64;
-        let changed_h = (candidate_h - oh).abs() as f64 * ratio;
-        if changed_w >= changed_h {
-            nw = candidate_w.max(100) as f64;
-            nh = nw / ratio;
-        } else {
-            nh = candidate_h.max(100) as f64;
-            nw = nh * ratio;
-        }
-    } else if hor {
-        nw = candidate_w.max(100) as f64;
-        nh = nw / ratio;
-    } else if ver {
-        nh = candidate_h.max(100) as f64;
-        nw = nh * ratio;
-    }
-
-    // Conserva una proporción exacta, también al alcanzar el tamaño mínimo.
-    let min_scale = (240.0 / nw).max((controls::bar_height(hwnd) as f64 + 8.0) / nh).max(1.0);
-    nw *= min_scale;
-    nh *= min_scale;
-    let nw = nw.round() as i32;
-    let nh = nh.round() as i32;
-    let left = if edges & 1 != 0 { right0 - nw }
-        else if edges & 2 != 0 { left0 }
-        else { left0 + (ow - nw) / 2 };
-    let top = if edges & 4 != 0 { bottom0 - nh }
-        else if edges & 8 != 0 { top0 }
-        else { top0 + (oh - nh) / 2 };
-    let _ = SetWindowPos(hwnd, HWND_TOPMOST, left, top, nw, nh, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-}
-
 unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 {
-        let event = w.0 as u32;
-        // WM_MOUSEMOVE es muy frecuente en todo el sistema. Fuera de un arrastre,
-        // se pasa al siguiente hook sin leer estructuras ni consultar la ventana.
-        if event == WM_MOUSEMOVE && POINTER_MODE.load(SeqCst) == 0 {
-            return CallNextHookEx(HHOOK::default(), code, w, l);
-        }
-        let hwnd = HWND(WINDOW.load(SeqCst) as _);
-        match event {
-            WM_LBUTTONDOWN => {
+        match w.0 as u32 {
+            WM_MBUTTONDOWN if VISIBLE.load(SeqCst) && !FULLSCREEN.load(SeqCst) => {
                 let data = &*(l.0 as *const MSLLHOOKSTRUCT);
-                begin_pointer(hwnd, data.pt);
+                let hwnd = HWND(WINDOW.load(SeqCst) as _);
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok()
+                    && data.pt.x >= r.left && data.pt.x < r.right
+                    && data.pt.y >= r.top && data.pt.y < r.bottom
+                {
+                    let target = WindowFromPoint(data.pt);
+                    if (target == hwnd || IsChild(hwnd, target).as_bool())
+                        && MIDDLE_PENDING.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
+                    {
+                        MIDDLE_START_X.store(data.pt.x as isize, SeqCst);
+                        MIDDLE_START_Y.store(data.pt.y as isize, SeqCst);
+                        if PostMessageW(hwnd, MIDDLE_START, WPARAM(0), LPARAM(0)).is_ok() {
+                            return LRESULT(1);
+                        }
+                        MIDDLE_PENDING.store(false, SeqCst);
+                    }
+                }
             }
-            WM_MOUSEMOVE => {
-                let data = &*(l.0 as *const MSLLHOOKSTRUCT);
-                move_or_resize(hwnd, data.pt);
+            WM_MBUTTONUP => {
+                if MIDDLE_PENDING.load(SeqCst) {
+                    let hwnd = HWND(WINDOW.load(SeqCst) as _);
+                    let _ = PostMessageW(hwnd, MIDDLE_END, WPARAM(0), LPARAM(0));
+                    return LRESULT(1);
+                }
             }
-            WM_LBUTTONUP => POINTER_MODE.store(0, SeqCst),
             _ => {}
         }
     }
     CallNextHookEx(HHOOK::default(), code, w, l)
 }
 
-unsafe fn toggle_fullscreen(hwnd: HWND) {
-    if !FULLSCREEN.load(SeqCst) {
-        let mut current = RECT::default();
-        if GetWindowRect(hwnd, &mut current).is_err() { return; }
-        WINDOWED_RECT.set(Some(current));
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() { return; }
-        let r = mi.rcMonitor;
-        FULLSCREEN.store(true, SeqCst);
-        POINTER_MODE.store(0, SeqCst);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    } else {
-        let Some(r) = WINDOWED_RECT.get() else { return };
-        FULLSCREEN.store(false, SeqCst);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    }
-    let _ = InvalidateRect(hwnd, None, true);
+unsafe fn begin_middle_drag(hwnd: HWND) {
+    if !VISIBLE.load(SeqCst) || FULLSCREEN.load(SeqCst) { return; }
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r).is_err() { return; }
+    let start = POINT {
+        x: MIDDLE_START_X.load(SeqCst) as i32,
+        y: MIDDLE_START_Y.load(SeqCst) as i32,
+    };
+    MIDDLE_DRAG.with(|drag| drag.set(Some((start, POINT { x: r.left, y: r.top }))));
+    SetCapture(hwnd);
 }
 
-unsafe fn apply_control(hwnd: HWND, action: controls::Action) {
-    if matches!(action, controls::Action::Fullscreen) {
-        toggle_fullscreen(hwnd);
-    } else {
-        VIEW.with(|v| {
-            if let Ok(mut view) = v.try_borrow_mut() {
-                if let Some(view) = view.as_mut() { view.control_action(action); }
-            }
-        });
-        match action {
-            controls::Action::ZoomIn | controls::Action::ZoomOut => {
-                let _ = InvalidateRect(hwnd, None, false);
-            }
-            _ => controls::invalidate_bar(hwnd, false),
-        }
-    }
+unsafe fn move_middle_drag(hwnd: HWND, l: LPARAM) {
+    let Some((start, origin)) = MIDDLE_DRAG.with(|drag| drag.get()) else { return };
+    let mut p = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
+    let _ = ClientToScreen(hwnd, &mut p);
+    let _ = SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        origin.x + p.x - start.x,
+        origin.y + p.y - start.y,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+    );
+}
+
+unsafe fn end_middle_drag(hwnd: HWND) {
+    MIDDLE_PENDING.store(false, SeqCst);
+    MIDDLE_DRAG.with(|drag| drag.set(None));
+    if GetCapture() == hwnd { let _ = ReleaseCapture(); }
 }
 
 unsafe fn open(hwnd: HWND) {
@@ -263,47 +308,25 @@ unsafe fn open(hwnd: HWND) {
     let previous = GetForegroundWindow();
     let previous_focus = explorer::file_list_focus(previous);
     let Some(path) = explorer::selected_file() else { return };
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let _ = GetMonitorInfoW(MonitorFromWindow(previous, MONITOR_DEFAULTTONEAREST), &mut mi);
-    let r = mi.rcWork;
-    let bar = controls::bar_height(hwnd);
-    let max = (((r.right - r.left) * 3 / 4).max(240), ((r.bottom - r.top) * 3 / 4 - bar).max(100));
-    let Ok(mut view) = previews::open(hwnd, &path, max) else { return };
-    let (vw, vh) = view.size();
-    let w = vw.max(240).min((r.right - r.left).max(240));
-    let content_h = vh.max(1).min((r.bottom - r.top - bar).max(1));
-    let h = content_h + bar;
-    let (x, y) = ((r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2);
-    FULLSCREEN.store(false, SeqCst);
-    WINDOWED_RECT.set(None);
-    CONTROL_CAPTURE.set(false);
-    POINTER_MODE.store(0, SeqCst);
-    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-    view.layout(w, content_h);
+    let m = monitor(previous).rcMonitor;
+    let Ok(view) = previews::open(hwnd, &path, (m.right - m.left, m.bottom - m.top)) else { return };
     PREVIOUS.set(previous.0 as isize);
     PREVIOUS_FOCUS.set(previous_focus.map_or(0, |focus| focus.0 as isize));
-    CONTROL_KIND.store(match view.control_model() {
-        controls::Model::Media { .. } => 1,
-        controls::Model::Image => 2,
-        controls::Model::Pages { .. } => 3,
-        controls::Model::Generic => 0,
-    }, SeqCst);
     VIEW.with(|v| *v.borrow_mut() = Some(view));
+    place(hwnd, previous);
+    relayout(hwnd);
     VISIBLE.store(true, SeqCst);
-    // Una pulsación de Alt permite tomar el foco sin cambiar la activación del primer SetWindowPos.
+    // una pulsación de Alt permite tomar el foco
     keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
     keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
-    let _ = InvalidateRect(hwnd, None, true);
 }
 
 unsafe fn close(hwnd: HWND) {
     if !VISIBLE.swap(false, SeqCst) { return; }
-    POINTER_MODE.store(0, SeqCst);
-    CONTROL_KIND.store(0, SeqCst);
-    CONTROL_CAPTURE.set(false);
-    if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+    MIDDLE_PENDING.store(false, SeqCst);
+    end_middle_drag(hwnd);
     if GetForegroundWindow() == hwnd {
         let previous = HWND(PREVIOUS.get() as _);
         let previous_focus = HWND(PREVIOUS_FOCUS.get() as _);
@@ -325,6 +348,10 @@ unsafe fn close(hwnd: HWND) {
         }
     }
     let _ = ShowWindow(hwnd, SW_HIDE);
+    FULL.set(None);
+    FULLSCREEN.store(false, SeqCst);
+    SLIDING.set(None);
+    HOVER.set((-1, -1));
     let old = VIEW.with(|v| v.borrow_mut().take());
     drop(old); // libera memoria, reproductor y controles
 }
@@ -333,85 +360,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     match msg {
         TOGGLE if w.0 == 1 => open(hwnd),
         TOGGLE => close(hwnd),
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut ps);
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            let background = CreateSolidBrush(COLORREF(0x001E1E1E));
-            let _ = FillRect(dc, &client, background);
-            let _ = DeleteObject(background);
-            VIEW.with(|v| if let Ok(view) = v.try_borrow() {
-                if let Some(view) = view.as_ref() {
-                    view.paint(dc);
-                    controls::paint(dc, hwnd, client.right - client.left, client.bottom - client.top, view.control_model());
-                    let border = CreateSolidBrush(COLORREF(0x003D3D3D));
-                    let _ = FrameRect(dc, &client, border);
-                    let _ = DeleteObject(border);
-                }
-            });
-            let _ = EndPaint(hwnd, &ps);
+        MIDDLE_START => begin_middle_drag(hwnd),
+        MIDDLE_END => end_middle_drag(hwnd),
+        WM_NCCALCSIZE if w.0 != 0 => {} // sin marco
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => relayout(hwnd),
+        WM_PAINT => paint(hwnd),
+        WM_NCHITTEST => return LRESULT(hit_test(hwnd, l) as isize),
+        WM_SIZING => {
+            sizing(hwnd, w.0, &mut *(l.0 as *mut RECT));
+            return LRESULT(1);
         }
-        WM_SIZE => {
-            if VISIBLE.load(SeqCst) {
-                let mut client = RECT::default();
-                let _ = GetClientRect(hwnd, &mut client);
-                let width = client.right - client.left;
-                let height = (client.bottom - client.top - controls::bar_height(hwnd)).max(1);
-                VIEW.with(|v| if let Ok(mut view) = v.try_borrow_mut() {
-                    if let Some(view) = view.as_mut() { view.layout(width, height); }
-                });
-                let _ = InvalidateRect(hwnd, None, true);
-            }
-        }
-        WM_LBUTTONDOWN => {
-            let x = l.0 as i16 as i32;
-            let y = (l.0 >> 16) as i16 as i32;
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            let width = client.right - client.left;
-            let height = client.bottom - client.top;
-            let bar = controls::bar_height(hwnd);
-            if y >= height - bar {
-                CONTROL_CAPTURE.set(true);
-                let _ = SetCapture(hwnd);
-                let model = control_hit_model();
-                if let Some(a) = controls::action_at(x, y, width, height, bar, model) {
-                    apply_control(hwnd, a);
-                }
-            }
-        }
-        WM_MOUSEMOVE if CONTROL_CAPTURE.get() => {
-            let x = l.0 as i16 as i32;
-            let y = (l.0 >> 16) as i16 as i32;
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            let width = client.right - client.left;
-            let height = client.bottom - client.top;
-            let bar = controls::bar_height(hwnd);
-            let model = control_hit_model();
-            if let Some(a @ (controls::Action::Seek(_) | controls::Action::SetVolume(_))) =
-                controls::action_at(x, y, width, height, bar, model) {
-                apply_control(hwnd, a);
-            }
-        }
-        WM_LBUTTONUP if CONTROL_CAPTURE.get() => {
-            CONTROL_CAPTURE.set(false);
-            let _ = ReleaseCapture();
+        WM_MOUSEMOVE if MIDDLE_DRAG.with(|drag| drag.get().is_some()) => move_middle_drag(hwnd, l),
+        WM_CAPTURECHANGED => MIDDLE_DRAG.with(|drag| drag.set(None)),
+        WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => mouse(hwnd, msg, w, l),
+        WM_NCMOUSEMOVE => {
+            if HOVER.replace((-1, -1)) != (-1, -1) { redraw(hwnd); }
+            return DefWindowProcW(hwnd, msg, w, l);
         }
         WM_CTLCOLORSTATIC => {
             let dc = HDC(w.0 as _);
             SetTextColor(dc, COLORREF(0x00DDDDDD));
-            SetBkColor(dc, COLORREF(0x001E1E1E));
-            SetDCBrushColor(dc, COLORREF(0x001E1E1E));
+            SetBkColor(dc, bar::BG);
+            SetDCBrushColor(dc, bar::BG);
             return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
         }
-        WM_ERASEBKGND => return LRESULT(1),
-        WM_COMMAND | WM_HSCROLL | WM_TIMER | WM_SETFOCUS | WM_NOTIFY | WM_KEYDOWN | WM_MOUSEWHEEL => VIEW.with(|v| {
-            if let Ok(mut v) = v.try_borrow_mut() {
-                if let Some(v) = v.as_mut() { v.event(msg, w, l) }
-            }
-        }),
+        WM_TIMER => {
+            with(|v| v.event(msg, w, l));
+            let size = with(|v| v.size());
+            if FULL.get().is_none() && size.is_some_and(|s| s != NATURAL.get()) { place(hwnd, hwnd); }
+            redraw(hwnd);
+        }
+        WM_COMMAND | WM_SETFOCUS | WM_NOTIFY | WM_KEYDOWN | WM_MOUSEWHEEL => {
+            with(|v| v.event(msg, w, l));
+            if msg == WM_KEYDOWN || msg == WM_MOUSEWHEEL { redraw(hwnd); }
+        }
         _ => return DefWindowProcW(hwnd, msg, w, l),
     }
     LRESULT(0)
@@ -421,22 +404,20 @@ fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: 8, dwICC: ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES });
+        let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: 8, dwICC: ICC_LISTVIEW_CLASSES });
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: w!("FastLook"),
-            hbrBackground: CreateSolidBrush(COLORREF(0x001E1E1E)), hCursor: LoadCursorW(None, IDC_ARROW)?,
-            ..Default::default()
+            hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default()
         };
         RegisterClassW(&class);
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, class.lpszClassName, w!(""),
-            WS_POPUP | WS_CLIPCHILDREN, 0, 0, 0, 0, None, None, instance, None)?;
+            WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN, 0, 0, 0, 0, None, None, instance, None)?;
         WINDOW.store(hwnd.0 as isize, SeqCst);
-        // Esquinas redondeadas y sin animación: aparece al instante.
         let (round, off) = (2u32, BOOL(1));
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4);
-        // Los hooks tienen su propio hilo para que la carga y el renderizado no retrasen el atajo.
+        // el teclado va en su propio hilo para que nunca espere a una carga
         std::thread::spawn(|| {
             let _ = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), HINSTANCE::default(), 0);
             let _ = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), HINSTANCE::default(), 0);

@@ -1,5 +1,4 @@
-use super::{fail, image::{self, Image}, View};
-use crate::controls::{Action, Model};
+use super::{bar::{Action, Item}, fail, image::{self, Image}, View};
 use resvg::tiny_skia::Pixmap;
 use std::path::Path;
 use windows::core::{Interface, Result, HSTRING};
@@ -46,59 +45,66 @@ fn background<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 
 fn draw(doc: &Doc, page: u32, max: (i32, i32)) -> Result<Image> {
     let png = background(|| doc.render(page, max))?;
-    let pixmap = Pixmap::decode_png(&png).map_err(fail)?;
-    // Libera el PNG comprimido antes de asignar el bitmap final de Windows.
-    // Reduce el pico de RAM durante la apertura y al cambiar de página.
-    drop(png);
-    image::from_pixmap(&pixmap)
+    image::from_pixmap(&Pixmap::decode_png(&png).map_err(fail)?)
 }
 
-struct Pdf { doc: Doc, page: u32, count: u32, parent: HWND, max: (i32, i32), client: (i32, i32), image: Image }
+struct Pdf { doc: Doc, page: u32, count: u32, max: (i32, i32), zoom: f32, image: Image }
 
 impl Pdf {
-    fn step(&mut self, step: i32) {
-        if self.count == 0 { return; }
+    fn zoom_by(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(0.25, 8.0);
+        self.image.set_zoom(self.zoom);
+    }
+
+    fn go(&mut self, step: i32) {
         let next = (self.page as i32 + step).clamp(0, self.count as i32 - 1) as u32;
         if next == self.page { return; }
         if let Ok(mut image) = draw(&self.doc, next, self.max) {
-            image.layout(self.client.0, self.client.1);
+            image.area = self.image.area;
+            image.set_zoom(self.zoom);
             self.image = image;
             self.page = next;
-            unsafe { let _ = InvalidateRect(self.parent, None, true); }
         }
     }
 }
 
 impl View for Pdf {
     fn size(&self) -> (i32, i32) { self.image.size() }
-    fn layout(&mut self, w: i32, h: i32) {
-        self.client = (w, h);
-        self.image.layout(w, h);
-    }
+    fn layout(&mut self, r: RECT) { self.image.area = r; }
     fn paint(&self, dc: HDC) { self.image.paint(dc) }
-    fn control_model(&self) -> Model { Model::Pages { page: self.page + 1, total: self.count } }
-    fn control_action(&mut self, action: Action) {
-        match action {
-            Action::PreviousPage => self.step(-1),
-            Action::NextPage => self.step(1),
+    fn controls(&self) -> Vec<Item> {
+        vec![Item::Button("\u{E71F}", Action::ZoomOut),
+             Item::Button("\u{E8A3}", Action::ZoomIn),
+             Item::Button("\u{E76B}", Action::Prev),
+             Item::Label(format!("{} / {}", self.page + 1, self.count)),
+             Item::Button("\u{E76C}", Action::Next)]
+    }
+    fn action(&mut self, a: Action) {
+        match a {
+            Action::ZoomIn => self.zoom_by(1.25),
+            Action::ZoomOut => self.zoom_by(0.8),
+            Action::Prev => self.go(-1),
+            Action::Next => self.go(1),
             _ => {}
         }
     }
-    // rueda, flechas y RePág/AvPág cambian de página.
-    fn event(&mut self, msg: u32, w: WPARAM, _: LPARAM) {
-        let step = match (msg, w.0 as u16) {
-            (WM_MOUSEWHEEL, _) => if ((w.0 >> 16) as i16) > 0 { -1 } else { 1 },
-            (WM_KEYDOWN, 0x22 | 0x27 | 0x28) => 1,
-            (WM_KEYDOWN, 0x21 | 0x25 | 0x26) => -1,
-            _ => return,
-        };
-        self.step(step);
+    fn pans(&self) -> bool { self.zoom > 1.0 }
+    fn event(&mut self, msg: u32, w: WPARAM, l: LPARAM) {
+        if matches!(msg, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP) {
+            self.image.event(msg, w, l);
+        }
+        match (msg, w.0 as u16) {
+            (WM_MOUSEWHEEL, _) => self.go(if ((w.0 >> 16) as i16) > 0 { -1 } else { 1 }),
+            (WM_KEYDOWN, 0x22 | 0x27 | 0x28) => self.go(1),
+            (WM_KEYDOWN, 0x21 | 0x25 | 0x26) => self.go(-1),
+            _ => {}
+        }
     }
 }
 
-pub fn open(parent: HWND, path: &Path, max: (i32, i32)) -> Result<Box<dyn View>> {
+pub fn open(_: HWND, path: &Path, max: (i32, i32)) -> Result<Box<dyn View>> {
     let doc = background(|| Doc::load(path))?;
     let count = doc.0.PageCount()?;
     let image = draw(&doc, 0, max)?;
-    Ok(Box::new(Pdf { doc, page: 0, count, parent, max, client: (0, 0), image }))
+    Ok(Box::new(Pdf { doc, page: 0, count, max, zoom: 1.0, image }))
 }
